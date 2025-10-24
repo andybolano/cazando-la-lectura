@@ -1,0 +1,947 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Cazando la lectura</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <!-- Modal de instrucciones inicial -->
+  <div id="instructionsModal" class="instructions-modal">
+    <div class="instructions-content">
+      <h2>Configuración Importante</h2>
+      <ul>
+        <li>Usa <strong>auriculares o audífonos</strong></li>
+        <li>Permite el acceso al <strong>micrófono</strong></li>
+        <li>Lee junto con la narración para ser detectado</li>
+      </ul>
+      <button id="closeInstructionsBtn">¡Entendido, comenzar!</button>
+    </div>
+  </div>
+
+  <!-- Selector de voz oculto - usa automáticamente Google español -->
+  <select id="voiceSelect" class="hidden"></select>
+
+  <!-- Controles principales en el centro -->
+  <div class="main-controls">
+    <div class="timer-display" id="timer">00:00.000</div>
+    
+    <div class="control-buttons">
+      <button class="start-btn" id="startBtn">Empezar</button>
+      <button class="stop-btn hidden" id="stopBtn">Detener</button>
+    </div>
+  </div>
+
+  <!-- Indicador de estado en la parte inferior -->
+  <div class="status-indicator">
+    <span id="state">Listo para comenzar</span>
+  </div>
+
+  <!-- Elementos ocultos pero necesarios para la funcionalidad -->
+  <input type="file" id="pdfInput" accept="application/pdf" class="hidden" />
+  <div id="paragraph" class="hidden"></div>
+  <div id="progress" class="hidden"></div>
+  <div id="match" class="hidden"></div>
+  <div id="asr" class="hidden"></div>
+  <div id="log" class="hidden"></div>
+  
+  <!-- Configuraciones ocultas con valores por defecto -->
+  <select id="asrLang" class="hidden">
+    <option value="es-ES" selected>Español (España)</option>
+  </select>
+  <select id="ngram" class="hidden">
+    <option selected>6</option>
+  </select>
+  <select id="threshold" class="hidden">
+    <option value="0.75" selected>0.75</option>
+  </select>
+  <select id="ttsVolume" class="hidden">
+    <option value="0.03" selected>30%</option>
+  </select>
+
+  <!-- PDF.js desde CDN -->
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
+  <script>
+    // Configurar PDF.js worker
+    pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
+  </script>
+  <script>
+  // ===== Utilidades =====
+  const $ = (id) => document.getElementById(id);
+  const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+
+  function normalizeText(t){
+    return t
+      .toLowerCase()
+      .normalize("NFD").replace(/\p{Diacritic}/gu, "")
+      .replace(/[\u201C\u201D\u2018\u2019]/g,'"')
+      .replace(/[^a-z0-9áéíóúüñ\s\-']/gi,' ')
+      .replace(/\s+/g,' ')
+      .trim();
+  }
+
+  function tokenize(t){
+    return normalizeText(t).split(' ').filter(Boolean);
+  }
+
+  // Levenshtein para similitud de cadenas cortas (n-gram)
+  function levenshtein(a,b){
+    const m=a.length,n=b.length; const dp=Array.from({length:m+1},()=>Array(n+1).fill(0));
+    for(let i=0;i<=m;i++) dp[i][0]=i; for(let j=0;j<=n;j++) dp[0][j]=j;
+    for(let i=1;i<=m;i++) for(let j=1;j<=n;j++){
+      const cost=a[i-1]===b[j-1]?0:1;
+      dp[i][j]=Math.min(dp[i-1][j]+1, dp[i][j-1]+1, dp[i-1][j-1]+cost);
+    }
+    return dp[m][n];
+  }
+
+  function similarityWords(arrA, arrB){
+    // compara arrays de palabras (mismo largo esperado)
+    const a=arrA.join(' '), b=arrB.join(' ');
+    const dist=levenshtein(a,b); const maxLen=Math.max(a.length,b.length)||1;
+    return 1 - dist/maxLen; // 0..1
+  }
+
+  function pickRandomParagraph(paragraphs){
+    const candidates = paragraphs.filter(p => p && p.length>220 && /\w/.test(p));
+    if (!candidates.length) return paragraphs[Math.floor(Math.random()*paragraphs.length)]||'';
+    return candidates[Math.floor(Math.random()*candidates.length)];
+  }
+
+  function buildWordOffsets(text){
+    // retorna indices de inicio de cada palabra en el string original (para onboundary charIndex)
+    const offsets=[]; let inWord=false;
+    for(let i=0;i<text.length;i++){
+      const ch=text[i]; const isWord=/[\p{L}\p{N}']/u.test(ch);
+      if(isWord && !inWord){ offsets.push(i); inWord=true; }
+      if(!isWord && inWord){ inWord=false; }
+    }
+    return offsets;
+  }
+
+  function highlightAtWord(text, wordIdx, wordOffsets){
+    if(!wordOffsets.length) return text;
+    const start = wordOffsets[wordIdx] ?? wordOffsets[wordOffsets.length-1] ?? 0;
+    // encontrar fin de palabra
+    let end=start; while(end<text.length && /[\p{L}\p{N}']/u.test(text[end])) end++;
+    const before = text.slice(0,start);
+    const word = text.slice(start,end);
+    const after = text.slice(end);
+    return `${before}<mark>${word}</mark>${after}`;
+  }
+
+  // ===== Estado global del MVP =====
+  let paragraphs=[];         // string[]
+  let currentParagraphIndex=0; // índice del párrafo actual en el array paragraphs
+  let paragraphRaw='';       // string elegido
+  let paragraphTokens=[];    // tokens normalizados
+  let wordOffsets=[];        // offsets de palabra en texto original
+  let ttsUtterance=null;     // SpeechSynthesisUtterance
+  let currentWordIdx=0;      // indice de palabra actual que TTS está pronunciando
+  let timerStart=0;          // ms epoch
+  let timerHandle=null;      // interval
+  let timeoutHandle=null;    // timeout para límite de tiempo
+  let recog=null;            // webkitSpeechRecognition
+  let recogWords=[];         // buffer de palabras reconocidas (ultimas 60)
+  let running=false;         // flag general
+  const TIME_LIMIT = 20000;  // 20 segundos en milisegundos
+  let ttsEndTime = 0;        // timestamp cuando TTS termina (para ventana de exclusión)
+  let ttsStartTime = 0;      // timestamp cuando TTS comienza
+  let audioContext = null;   // Web Audio API context para cancelación de eco
+  let micStream = null;      // Stream del micrófono
+  let asrPausedForTTS = false; // Flag para saber si ASR está pausado por TTS
+  let ttsFinishedProcessed = false; // Flag para evitar procesar onend múltiples veces
+  let ttsTimeoutHandle = null; // Timeout de seguridad para reanudar ASR
+
+  // ===== Soporte =====
+  function detectSupport(){
+    const ttsOK = 'speechSynthesis' in window && 'SpeechSynthesisUtterance' in window;
+    const asrOK = 'webkitSpeechRecognition' in window; // Chrome
+    const pdfOK = !!window['pdfjsLib'];
+    // Solo mostrar en consola para interfaz minimalista
+    console.log('TTS:', ttsOK ? 'OK' : 'NO');
+    console.log('ASR:', asrOK ? 'OK' : 'NO');
+    console.log('PDF.js:', pdfOK ? 'OK' : 'NO');
+  }
+
+  // ===== PDF → texto =====
+  async function extractTextFromPDF(file){
+    const arrayBuffer = await file.arrayBuffer();
+    const pdf = await pdfjsLib.getDocument({data: arrayBuffer}).promise;
+    let fullText='';
+    for(let i=1;i<=pdf.numPages;i++){
+      const page = await pdf.getPage(i);
+      const textContent = await page.getTextContent();
+      const pageText = textContent.items.map(it => it.str).join(' ');
+      fullText += '\n\n' + pageText;
+    }
+    return fullText;
+  }
+
+  function splitParagraphs(text){
+    // Mejorada división de párrafos para PDFs
+    return text
+      // Normalizar espacios y saltos de línea
+      .replace(/\r\n/g, '\n')
+      .replace(/\r/g, '\n')
+      // Unir líneas que parecen ser continuación (no terminan en punto, dos puntos, etc.)
+      .replace(/([^.!?:;])\n([a-záéíóúüñ])/gi, '$1 $2')
+      // Separar por puntos seguidos de mayúscula (nuevo párrafo)
+      .replace(/([.!?])\s*([A-ZÁÉÍÓÚÜÑ])/g, '$1\n\n$2')
+      // Separar por múltiples espacios o saltos de línea
+      .replace(/\n{2,}/g, '\n\n')
+      .replace(/\s{3,}/g, '\n\n')
+      // Dividir en párrafos
+      .split(/\n\n+/)
+      .map(p => p.trim())
+      .filter(p => p && p.length > 50) // Filtrar párrafos muy cortos
+      .filter(p => /[a-záéíóúüñ]/i.test(p)); // Debe contener letras
+  }
+
+  // ===== TTS =====
+  function populateVoices(){
+    const voices = speechSynthesis.getVoices();
+    const sel=$('voiceSelect'); sel.innerHTML='';
+
+    // Buscar específicamente la voz de Google español (España)
+    let googleVoice = voices.find(v => {
+      const name = v.name.toLowerCase();
+      const lang = (v.lang || '').toLowerCase();
+      return (name.includes('google') && lang === 'es-es') ||
+             (!v.localService && lang === 'es-es');
+    });
+
+    // Si no existe es-ES, buscar cualquier voz de Google en español
+    if(!googleVoice) {
+      googleVoice = voices.find(v => {
+        const name = v.name.toLowerCase();
+        const lang = (v.lang || '').toLowerCase();
+        return (name.includes('google') && lang.startsWith('es')) ||
+               (!v.localService && lang.startsWith('es'));
+      });
+    }
+
+    if(googleVoice) {
+      const opt=document.createElement('option');
+      opt.value=googleVoice.name;
+      opt.textContent=googleVoice.name;
+      opt.selected = true;
+      sel.appendChild(opt);
+      console.log(`✅ Usando voz: ${googleVoice.name} (${googleVoice.lang})`);
+    } else {
+      console.error('❌ No se encontró voz de Google en español. Verifica que estés usando Chrome.');
+      // Fallback: usar primera voz española disponible
+      const spanishVoice = voices.find(v => /es/i.test(v.lang));
+      if(spanishVoice) {
+        const opt=document.createElement('option');
+        opt.value=spanishVoice.name;
+        opt.textContent=spanishVoice.name;
+        opt.selected = true;
+        sel.appendChild(opt);
+        console.log(`⚠️ Usando voz alternativa: ${spanishVoice.name} (${spanishVoice.lang})`);
+      }
+    }
+  }
+
+  function getSelectedVoice(){
+    const name=$('voiceSelect').value; return speechSynthesis.getVoices().find(v=>v.name===name)||null;
+  }
+
+  // Detectar si es una voz de Google y obtener volumen apropiado
+  function getVolumeForVoice(voice){
+    if(!voice) return 0.3; // volumen por defecto
+
+    const voiceName = voice.name.toLowerCase();
+    const voiceLang = (voice.lang || '').toLowerCase();
+
+    // Detectar voces de Google por múltiples características
+    const isGoogleVoice = voiceName.includes('google') ||
+                          voiceName.includes('chrome') ||
+                          voice.name.startsWith('Google ') ||
+                          // Voces de Google suelen tener formato "Google español" o similar
+                          (voiceName.includes('español') && !voice.localService) ||
+                          // Voces online (no locales) suelen ser de Google
+                          (!voice.localService && voiceLang.startsWith('es'));
+
+    if(isGoogleVoice) {
+      console.log(`🔊 Voz de Google detectada: "${voice.name}" (localService: ${voice.localService}) - Volumen a 0.1 (MUY BAJO)`);
+      return 0.1; // Volumen MUY BAJO (10%) para evitar que el micrófono lo capte
+    }
+
+    console.log(`🔊 Voz estándar: "${voice.name}" (localService: ${voice.localService}) - Volumen normal 0.3`);
+    return 0.3; // volumen normal para otras voces
+  }
+
+  function startTTS(text){
+    stopTTS();
+    const u=new SpeechSynthesisUtterance(text);
+    const v=getSelectedVoice();
+    if(v) u.voice=v;
+
+    // Usar volumen del selector ttsVolume (por defecto 50%)
+    const volume = parseFloat($('ttsVolume').value) || 0.5;
+    u.rate=1.0; u.pitch=1.0; u.volume=volume;
+    console.log(`🔊 Volumen TTS configurado: ${(volume*100).toFixed(0)}%`);
+
+    u.onstart = () => {
+      ttsStartTime = performance.now();
+      ttsFinishedProcessed = false; // Reset del flag
+      console.log('🔊 TTS inició');
+      console.log('📖 Párrafo que se está leyendo:', text);
+      console.log('---');
+      console.log('🎤 ASR permanece activo, filtrando eco por tiempo y similitud');
+      // NO pausamos el ASR, solo filtramos en onresult
+    };
+    u.onboundary = (ev) => {
+      if(ev.name==='word' || ev.charIndex>=0){
+        // aproximar indice de palabra usando charIndex
+        const idx = wordOffsets.findIndex((o, k)=> o<=ev.charIndex && (k===wordOffsets.length-1 || wordOffsets[k+1]>ev.charIndex));
+        if(idx>=0){ currentWordIdx = idx; updateProgress(); renderParagraph(); }
+      }
+    };
+    u.onend = () => {
+      ttsEndTime = performance.now();
+      console.log('🔊 TTS terminó');
+
+      // Si aún estamos corriendo, cargar y leer el siguiente párrafo SECUENCIAL
+      if(running) {
+        setTimeout(() => {
+          if(running) {
+            console.log('📖 Cargando siguiente párrafo secuencial (TTS terminó)...');
+            loadNextParagraph(true); // true = secuencial
+          }
+        }, 300); // Breve pausa entre párrafos
+      }
+    };
+    u.onerror = (e) => { console.log('TTS error: '+ (e.error||'desconocido')); };
+
+    ttsUtterance=u; speechSynthesis.speak(u);
+  }
+
+  function stopTTS(){
+    if(speechSynthesis.speaking || speechSynthesis.pending){ speechSynthesis.cancel(); }
+    ttsUtterance=null;
+    ttsFinishedProcessed = false;
+    if(ttsTimeoutHandle) {
+      clearTimeout(ttsTimeoutHandle);
+      ttsTimeoutHandle = null;
+    }
+  }
+
+  // Función centralizada para manejar el fin del TTS
+  async function handleTTSFinished(source = 'unknown') {
+    if(ttsFinishedProcessed) {
+      console.log(`⚠️ handleTTSFinished ya procesado, ignorando llamada desde: ${source}`);
+      return;
+    }
+    ttsFinishedProcessed = true;
+
+    console.log(`🔊 TTS terminó (fuente: ${source})`);
+    console.log(`   running: ${running}`);
+
+    // Limpiar timeout de seguridad si existe
+    if(ttsTimeoutHandle) {
+      clearTimeout(ttsTimeoutHandle);
+      ttsTimeoutHandle = null;
+    }
+
+    // Reanudar ASR inmediatamente después del TTS
+    if(running) {
+      console.log('⏰ Programando reanudación del ASR en 500ms...');
+      setTimeout(async () => {
+        console.log('⏰ Timeout de 500ms cumplido, verificando running...');
+        if(running) {
+          await resumeASR();
+
+          // Esperar 2 segundos más antes de cargar el siguiente párrafo SECUENCIAL
+          // Esto da tiempo al usuario para hablar y ser detectado
+          console.log('⏰ Programando siguiente párrafo secuencial en 2000ms...');
+          setTimeout(() => {
+            console.log('⏰ Timeout de 2000ms cumplido, verificando running...');
+            if(running) {
+              console.log('📖 Cargando siguiente párrafo secuencial (después de TTS)...');
+              loadNextParagraph(true); // true = secuencial
+            } else {
+              console.log('⚠️ No se carga siguiente párrafo: running es false');
+            }
+          }, 2000);
+        } else {
+          console.log('⚠️ No se reanuda ASR: running es false');
+        }
+      }, 500); // Esperar 500ms para que se disipe el eco
+    } else {
+      console.log('⚠️ No se programa reanudación: running es false desde el inicio');
+    }
+  }
+
+  // ===== Cargar siguiente párrafo =====
+  function loadNextParagraph(sequential = true){
+    if(!running) return;
+
+    if(sequential) {
+      // MODO SECUENCIAL: Avanzar al siguiente párrafo consecutivo (sin filtros)
+      currentParagraphIndex++;
+
+      // Si llegamos al final del libro, volver al inicio
+      if(currentParagraphIndex >= paragraphs.length) {
+        currentParagraphIndex = 0;
+        console.log('📚 Fin del libro alcanzado, reiniciando desde el inicio');
+      }
+
+      // Cargar el párrafo siguiente sin importar su longitud
+      paragraphRaw = paragraphs[currentParagraphIndex];
+      console.log(`📖 Cargando párrafo secuencial #${currentParagraphIndex + 1} de ${paragraphs.length} (${paragraphRaw.length} caracteres)`);
+    } else {
+      // MODO ALEATORIO: Seleccionar párrafo aleatorio (victoria del usuario)
+      console.log('🎲 Cargando párrafo aleatorio (victoria del usuario)');
+      paragraphRaw = pickRandomParagraph(paragraphs);
+
+      // Actualizar el índice para saber dónde estamos
+      currentParagraphIndex = paragraphs.indexOf(paragraphRaw);
+      if(currentParagraphIndex === -1) {
+        currentParagraphIndex = 0;
+      }
+      console.log(`🎯 Párrafo aleatorio seleccionado: #${currentParagraphIndex + 1} de ${paragraphs.length}`);
+    }
+
+    paragraphTokens = tokenize(paragraphRaw);
+    wordOffsets = buildWordOffsets(paragraphRaw);
+    currentWordIdx = 0;
+
+    // Limpiar buffer de palabras reconocidas para nuevo párrafo
+    // Pero mantener las últimas palabras por si el usuario estaba hablando
+    recogWords = recogWords.slice(-30);
+
+    renderParagraph();
+    updateProgress();
+
+    // Iniciar TTS con el nuevo párrafo
+    startTTS(paragraphRaw);
+
+    // NO reiniciar el timer - debe continuar hasta los 20 segundos totales
+    console.log('⏱️ Timer continúa corriendo (no se reinicia con nuevo párrafo)');
+  }
+
+  // ===== Inicialización de micrófono con cancelación de eco WebRTC =====
+  async function initMicrophoneWithEchoCancellation() {
+    try {
+      // Solicitar acceso al micrófono con constraints avanzadas para cancelación de eco
+      const constraints = {
+        audio: {
+          echoCancellation: true,        // Habilitar cancelación de eco
+          noiseSuppression: true,        // Reducción de ruido
+          autoGainControl: true,         // Control automático de ganancia
+          sampleRate: 48000,             // Alta calidad de audio
+          channelCount: 1                // Mono
+        }
+      };
+
+      micStream = await navigator.mediaDevices.getUserMedia(constraints);
+      console.log('🎤 Micrófono inicializado con cancelación de eco WebRTC');
+      return true;
+    } catch(err) {
+      console.error('❌ Error al inicializar micrófono con cancelación de eco:', err);
+      return false;
+    }
+  }
+
+  // ===== ASR (Reconocimiento) =====
+  async function startASR(){
+    console.log('🔵 startASR llamado');
+    stopASR();
+
+    // MEJORA 3: Inicializar micrófono con cancelación de eco WebRTC
+    if(!micStream) {
+      console.log('🎤 Inicializando micrófono...');
+      await initMicrophoneWithEchoCancellation();
+    } else {
+      console.log('🎤 Micrófono ya inicializado');
+    }
+
+    const R = new webkitSpeechRecognition();
+    R.lang = $('asrLang').value || 'es-ES';
+    R.continuous = true; R.interimResults = true; R.maxAlternatives = 1;
+
+    R.onstart = () => {
+      console.log('🟢 ASR escuchando (onstart disparado)');
+    };
+    R.onresult = (ev) => {
+      for(let i=ev.resultIndex; i<ev.results.length; i++){
+        const res = ev.results[i];
+        const txt = res[0].transcript || '';
+        const words = tokenize(txt);
+        if(!words.length) continue;
+
+        console.log(`🎤 ASR detectó: "${txt}" (${words.length} palabras)`);
+
+        // FILTRO 1: Similitud con el texto del TTS (SE EJECUTA SIEMPRE PRIMERO)
+        let similarity = 0;
+        let isFromParagraph = false;
+        if(paragraphTokens.length > 0) {
+          // Comparar las últimas 8 palabras del ASR
+          const asrSlice = words.slice(-8);
+
+          // Buscar SOLO en una ventana pequeña alrededor de la posición ACTUAL del TTS
+          // (no en todo el párrafo, porque el usuario puede estar adelantado)
+          const windowSize = 8;
+          const startIdx = Math.max(0, currentWordIdx - windowSize);
+          const endIdx = Math.min(paragraphTokens.length, currentWordIdx + windowSize);
+          const currentTTSWords = paragraphTokens.slice(startIdx, endIdx);
+
+          // Similitud con lo que el TTS está diciendo AHORA (para detectar eco)
+          const ttsEchoSimilarity = similarityWords(asrSlice, currentTTSWords);
+
+          // Similitud con CUALQUIER parte del párrafo (para saber si es lectura válida)
+          let maxParagraphSimilarity = 0;
+          const searchSize = Math.min(asrSlice.length, 8);
+          for(let i = 0; i <= paragraphTokens.length - searchSize; i++) {
+            const chunk = paragraphTokens.slice(i, i + searchSize);
+            const chunkSim = similarityWords(asrSlice, chunk);
+            if(chunkSim > maxParagraphSimilarity) {
+              maxParagraphSimilarity = chunkSim;
+            }
+          }
+
+          similarity = ttsEchoSimilarity;
+          isFromParagraph = maxParagraphSimilarity > 0.70; // Si coincide >70% con alguna parte del párrafo
+
+          console.log(`  🔍 Eco TTS actual: ${(ttsEchoSimilarity*100).toFixed(1)}% | Coincide con párrafo: ${(maxParagraphSimilarity*100).toFixed(1)}%`);
+
+          // Durante el TTS: SOLO bloquear si es eco de lo que TTS dice AHORA
+          // Y NO está leyendo adelantado del párrafo
+          if(speechSynthesis.speaking && similarity > 0.60 && !isFromParagraph) {
+            console.log(`  ❌ BLOQUEADO - Es eco del TTS ${(similarity*100).toFixed(1)}% (no es lectura del párrafo)`);
+            continue;
+          }
+
+          // Si está leyendo del párrafo (adelantado o sincronizado), SIEMPRE permitir
+          if(isFromParagraph) {
+            console.log(`  ✅ PERMITIDO - Leyendo del párrafo (${(maxParagraphSimilarity*100).toFixed(1)}% similitud)`);
+          }
+
+          // Después del TTS (1 segundo): bloquear si similitud > 50% y NO es del párrafo
+          const now = performance.now();
+          const timeSinceTTSEnd = now - ttsEndTime;
+          const isJustAfterTTS = (ttsEndTime > 0 && timeSinceTTSEnd < 1000);
+
+          if(isJustAfterTTS && similarity > 0.50 && !isFromParagraph) {
+            console.log(`  ❌ BLOQUEADO - Similitud ${(similarity*100).toFixed(1)}% después de TTS (${timeSinceTTSEnd.toFixed(0)}ms)`);
+            continue;
+          }
+        }
+
+        // Si pasa todos los filtros, es entrada válida
+        console.log(`  ✅ ACEPTADO - Similitud: ${(similarity*100).toFixed(1)}%`);
+
+        // Añadimos si es final o interino
+        recogWords.push(...words);
+        if(recogWords.length>120) recogWords = recogWords.slice(-120);
+        $('asr').textContent = recogWords.slice(-60).join(' ');
+        checkAlignment();
+      }
+    };
+    R.onend = () => {
+      console.log('🔴 ASR detenido (onend disparado)');
+    };
+    R.onerror = (e) => {
+      console.log('❌ ASR error: '+ (e.error||'desconocido'));
+    };
+
+    try {
+      R.start();
+      recog = R;
+      console.log('🚀 ASR iniciado (R.start() ejecutado)');
+    } catch(e) {
+      console.error('❌ Error al iniciar ASR:', e);
+    }
+  }
+
+  function pauseASR(){
+    if(!recog) {
+      console.log('⚠️ pauseASR: no hay reconocimiento activo');
+      return;
+    }
+    try {
+      recog.stop();
+      asrPausedForTTS = true;
+      console.log('⏸️ ASR pausado durante TTS');
+    } catch(e) {
+      console.error('❌ Error pausando ASR:', e);
+    }
+  }
+
+  async function resumeASR(){
+    console.log(`🔍 resumeASR llamado - asrPausedForTTS: ${asrPausedForTTS}, running: ${running}`);
+    if(!asrPausedForTTS || !running) {
+      console.log('⚠️ No se reanuda ASR (no estaba pausado o ya no está corriendo)');
+      return;
+    }
+    asrPausedForTTS = false;
+    console.log('▶️ Intentando reanudar ASR...');
+    await startASR();
+    console.log('✅ ASR reanudado exitosamente');
+  }
+
+  function stopASR(){
+    try { recog && recog.stop(); } catch(_){}
+    recog=null;
+    asrPausedForTTS = false;
+
+    // Liberar stream del micrófono
+    if(micStream) {
+      micStream.getTracks().forEach(track => track.stop());
+      micStream = null;
+    }
+  }
+
+  // ===== Cronómetro =====
+  function startTimer(){
+    stopTimer();
+    timerStart = performance.now();
+    timerHandle = setInterval(()=>{
+      const t=performance.now()-timerStart; $('timer').textContent = fmtTime(t);
+    }, 16);
+    
+    // Configurar timeout de 20 segundos
+    timeoutHandle = setTimeout(() => {
+      if(running) {
+        failureStop();
+      }
+    }, TIME_LIMIT);
+  }
+  
+  function stopTimer(){ 
+    if(timerHandle){ clearInterval(timerHandle); timerHandle=null; }
+    if(timeoutHandle){ clearTimeout(timeoutHandle); timeoutHandle=null; }
+  }
+  
+  function fmtTime(ms){
+    const m = Math.floor(ms/60000); const s = Math.floor((ms%60000)/1000); const ms3 = Math.floor(ms%1000).toString().padStart(3,'0');
+    return `${String(m).padStart(2,'0')}:${String(s).padStart(2,'0')}.${ms3}`;
+  }
+
+  // ===== Alineación lectura usuario vs TTS =====
+  function checkAlignment(){
+    if(!running) return;
+    const n = parseInt($('ngram').value,10) || 6;
+    const thr = parseFloat($('threshold').value) || .75;
+
+    // Verificamos coincidencia con la posición actual del TTS
+    const expected = paragraphTokens.slice(currentWordIdx, currentWordIdx+n);
+    if(expected.length<n) {
+      console.log(`⚠️ checkAlignment: esperando ${n} palabras, solo hay ${expected.length} disponibles`);
+      return; // al final del párrafo ya no valida
+    }
+
+    const asrTail = recogWords.slice(-n);
+    if(asrTail.length<n) {
+      console.log(`⚠️ checkAlignment: buffer ASR tiene ${recogWords.length} palabras, necesita ${n}`);
+      return;
+    }
+
+    const sim = similarityWords(expected, asrTail);
+    $('match').textContent = `${(sim*100).toFixed(1)}%`;
+
+    console.log(`🔍 checkAlignment:`);
+    console.log(`   TTS en posición: ${currentWordIdx} - "${expected.join(' ')}"`);
+    console.log(`   ASR últimas ${n}: "${asrTail.join(' ')}"`);
+    console.log(`   Similitud en posición actual: ${(sim*100).toFixed(1)}%`);
+
+    // BUSCAR EN TODO EL PÁRRAFO - permitir que el usuario se adelante
+    let maxSim = sim;
+    let bestMatchPosition = currentWordIdx;
+    let bestMatchText = expected.join(' ');
+
+    // Buscar desde la posición actual del TTS hasta el final del párrafo
+    const searchEnd = paragraphTokens.length - n;
+    console.log(`   🔎 Buscando coincidencias desde palabra ${currentWordIdx} hasta ${searchEnd}...`);
+
+    for(let i = currentWordIdx; i <= searchEnd; i++){
+      const chunk = paragraphTokens.slice(i, i + n);
+      if(chunk.length === n){
+        const chunkSim = similarityWords(chunk, asrTail);
+        if(chunkSim > maxSim){
+          maxSim = chunkSim;
+          bestMatchPosition = i;
+          bestMatchText = chunk.join(' ');
+          console.log(`   🔥 Mejor coincidencia en palabra ${i}: ${(chunkSim*100).toFixed(1)}% - "${chunk.join(' ')}"`);
+        }
+      }
+    }
+
+    // Criterios para victoria:
+    // 1. Similitud debe superar el umbral (75%)
+    // 2. Debe tener al menos n palabras en el buffer ASR
+    const hasEnoughWords = recogWords.length >= n;
+    const wordsAhead = bestMatchPosition - currentWordIdx;
+
+    console.log(`   📊 Evaluación:`);
+    console.log(`      Mejor similitud: ${(maxSim*100).toFixed(1)}% (necesita ≥${(thr*100).toFixed(1)}%)`);
+    console.log(`      Buffer ASR: ${recogWords.length} palabras (necesita ≥${n})`);
+    console.log(`      Posición encontrada: palabra ${bestMatchPosition} (TTS en ${currentWordIdx}, ${wordsAhead >= 0 ? '+' : ''}${wordsAhead} palabras)`);
+    console.log(`      Texto encontrado: "${bestMatchText}"`);
+    console.log(`      ✓ Umbral: ${maxSim >= thr}, ✓ Palabras suficientes: ${hasEnoughWords}`);
+
+    if(maxSim >= thr && hasEnoughWords){
+      console.log(`   🎉 ¡VICTORIA! Coincidencia detectada en el párrafo`);
+      successStop();
+    } else {
+      console.log(`   ❌ No cumple criterios de victoria`);
+    }
+  }
+
+  // ===== Animación de celebración =====
+  function createConfetti() {
+    const celebration = document.createElement('div');
+    celebration.className = 'celebration';
+    document.body.appendChild(celebration);
+    
+    // Crear 50 piezas de confeti
+    for(let i = 0; i < 50; i++) {
+      const confetti = document.createElement('div');
+      confetti.className = 'confetti';
+      confetti.style.left = Math.random() * 100 + '%';
+      confetti.style.animationDelay = Math.random() * 2 + 's';
+      confetti.style.animationDuration = (Math.random() * 2 + 2) + 's';
+      celebration.appendChild(confetti);
+    }
+    
+    // Remover después de la animación
+    setTimeout(() => {
+      document.body.removeChild(celebration);
+    }, 5000);
+  }
+  
+  function showSuccessMessage(time) {
+    const message = document.createElement('div');
+    message.className = 'success-message';
+    message.innerHTML = `
+      🎉 ¡ENCONTRADO! 🎉<br>
+      <div style="font-size: 18px; margin-top: 10px;">
+        Tiempo: ${time}
+      </div>
+    `;
+    document.body.appendChild(message);
+    
+    // Remover después de 3 segundos
+    setTimeout(() => {
+      message.style.opacity = '0';
+      setTimeout(() => {
+        if(document.body.contains(message)) {
+          document.body.removeChild(message);
+        }
+      }, 500);
+    }, 3000);
+  }
+  
+  function showFailureMessage() {
+    const message = document.createElement('div');
+    message.className = 'failure-message';
+    message.innerHTML = `
+      😞 ¡LOOSER! 😞<br>
+      <div style="font-size: 18px; margin-top: 10px;">
+        Tiempo agotado: 20 segundos
+      </div>
+    `;
+    document.body.appendChild(message);
+    
+    // Remover después de 3 segundos
+    setTimeout(() => {
+      message.style.opacity = '0';
+      setTimeout(() => {
+        if(document.body.contains(message)) {
+          document.body.removeChild(message);
+        }
+      }, 500);
+    }, 3000);
+  }
+  
+  function failureStop(){
+    running=false; stopTimer(); stopTTS(); stopASR();
+
+    // Limpiar timeout si existe
+    if(timeoutHandle) {
+      clearTimeout(timeoutHandle);
+      timeoutHandle = null;
+    }
+
+    // Efectos visuales de fallo
+    $('state').textContent = '❌ Tiempo agotado';
+    $('state').style.color = 'var(--danger)';
+    $('state').classList.add('pulse-failure');
+
+    // Mostrar mensaje de fallo
+    showFailureMessage();
+
+    console.log('❌ ¡Tiempo agotado! (LOOSER) - Presiona Empezar para nuevo párrafo aleatorio');
+
+    // Remover clase de pulso después de la animación
+    setTimeout(() => {
+      $('state').classList.remove('pulse-failure');
+      $('state').textContent = 'Listo para comenzar';
+      $('state').style.color = 'var(--muted)';
+      $('startBtn').classList.remove('hidden');
+      $('stopBtn').classList.add('hidden');
+      $('startBtn').disabled = false;
+    }, 3000);
+  }
+
+  function successStop(){
+    running=false; stopTimer(); stopTTS(); stopASR();
+    
+    // Limpiar timeout si existe
+    if(timeoutHandle) {
+      clearTimeout(timeoutHandle);
+      timeoutHandle = null;
+    }
+    
+    const t = performance.now()-timerStart;
+    const timeStr = fmtTime(t);
+    
+    // Efectos visuales
+    $('state').textContent = '✔️ ¡Encontrado!';
+    $('state').style.color = 'var(--ok)';
+    $('state').classList.add('pulse-success');
+    
+    // Animaciones de celebración
+    createConfetti();
+    showSuccessMessage(timeStr);
+    
+    console.log(`✅ ¡Coincidencia! Tiempo: ${timeStr}`);
+    
+    // Remover clase de pulso después de la animación
+    setTimeout(() => {
+      $('state').classList.remove('pulse-success');
+      $('state').textContent = 'Listo para comenzar';
+      $('state').style.color = 'var(--muted)';
+      $('startBtn').classList.remove('hidden');
+      $('stopBtn').classList.add('hidden');
+      $('startBtn').disabled = false;
+    }, 3000);
+  }
+
+  // ===== Render =====
+  function renderParagraph(){
+    $('progress').textContent = `${currentWordIdx} / ${paragraphTokens.length} palabras`;
+    $('paragraph').innerHTML = highlightAtWord(paragraphRaw, Math.max(0, Math.min(currentWordIdx, wordOffsets.length-1)), wordOffsets);
+  }
+
+  // ===== Flujo principal =====
+  async function startRun(){
+    if(!paragraphs.length){
+      // Cargar demo automáticamente si no hay PDF
+      const demo = `A veces la lectura es una aventura silenciosa que nos lleva por caminos inesperados.\n\nEn las bibliotecas, los lectores aprenden a orientar la mirada, a buscar pistas, a reconocer la cadencia de una voz. Cuando alguien comienza a leer, otro debe encontrar el rastro: localizar la página, el párrafo y la palabra exacta. Esa destreza no es magia: es práctica, paciencia y atención. Si prestas oído y enfocas tus ojos, pronto descubrirás cómo coincidir con la lectura ajena al ritmo preciso.`;
+      paragraphs = splitParagraphs(demo);
+      console.log('Demo cargado automáticamente');
+    }
+
+    // Primera vez: seleccionar párrafo aleatorio para variedad
+    // (las siguientes veces loadNextParagraph cargará secuencialmente)
+    paragraphRaw = pickRandomParagraph(paragraphs);
+
+    // Encontrar el índice del párrafo seleccionado
+    currentParagraphIndex = paragraphs.indexOf(paragraphRaw);
+    if(currentParagraphIndex === -1) {
+      currentParagraphIndex = 0;
+    }
+
+    console.log(`🎲 Inicio aleatorio: párrafo #${currentParagraphIndex + 1} de ${paragraphs.length}`);
+
+    paragraphTokens = tokenize(paragraphRaw);
+    wordOffsets = buildWordOffsets(paragraphRaw);
+    currentWordIdx = 0; recogWords = []; $('asr').textContent='';
+
+    renderParagraph(); updateProgress();
+
+    running=true; 
+    $('state').textContent='🎯 Leyendo...'; 
+    $('state').style.color='var(--warn)';
+    
+    // Cambiar botones
+    $('startBtn').classList.add('hidden');
+    $('stopBtn').classList.remove('hidden');
+
+    startTTS(paragraphRaw);
+    await sleep(100); // breve
+    await startASR();
+    startTimer();
+  }
+
+  function stopAll(){ 
+    running=false; stopTimer(); stopTTS(); stopASR(); 
+    $('state').textContent='Listo para comenzar'; 
+    $('state').style.color='var(--muted)';
+    $('startBtn').classList.remove('hidden');
+    $('stopBtn').classList.add('hidden');
+    $('startBtn').disabled = false;
+  }
+
+  function updateProgress(){
+    const paragraphInfo = paragraphs.length > 0 ? ` | Párrafo ${currentParagraphIndex + 1}/${paragraphs.length}` : '';
+    $('progress').textContent = `${currentWordIdx} / ${paragraphTokens.length} palabras${paragraphInfo}`;
+  }
+
+  // ===== Carga automática del PDF por defecto =====
+  async function loadDefaultPDF() {
+    try {
+      const libro = 'book.pdf'
+      // Intentar cargar usando fetch (funciona en servidor web)
+      const response = await fetch('./'+libro);
+      if (!response.ok) throw new Error('PDF no encontrado via fetch');
+      
+      const arrayBuffer = await response.arrayBuffer();
+      const pdf = await pdfjsLib.getDocument({data: arrayBuffer}).promise;
+      let fullText = '';
+      
+      for(let i = 1; i <= pdf.numPages; i++){
+        const page = await pdf.getPage(i);
+        const textContent = await page.getTextContent();
+        const pageText = textContent.items.map(it => it.str).join(' ');
+        fullText += '\n\n' + pageText;
+      }
+      
+      paragraphs = splitParagraphs(fullText);
+      console.log(`📄 PDF por defecto cargado automáticamente. Párrafos detectados: ${paragraphs.length}`);
+      $('state').textContent = `📄 PDF cargado (${paragraphs.length} párrafos)`;
+      return true;
+      
+    } catch(err) {
+      console.log('⚠️ No se pudo cargar el PDF automáticamente: ' + err.message);
+      return false;
+    }
+  }
+
+  // ===== Eventos UI =====
+  window.addEventListener('load', async ()=>{
+    detectSupport();
+    if('speechSynthesis' in window){ populateVoices(); speechSynthesis.onvoiceschanged = populateVoices; }
+    
+    // Intentar cargar PDF por defecto
+    console.log('🚀 Iniciando aplicación...');
+    const pdfLoaded = await loadDefaultPDF();
+    
+    if (!pdfLoaded) {
+      console.log('📋 Usando demo por defecto');
+    }
+
+    // Event listener para cerrar el modal de instrucciones
+    $('closeInstructionsBtn').addEventListener('click', ()=>{
+      $('instructionsModal').classList.add('hidden');
+      console.log('✅ Instrucciones leídas - Modal cerrado');
+    });
+
+    $('startBtn').addEventListener('click', ()=>{
+      $('startBtn').disabled=true; 
+      startRun().finally(()=>{
+        // El botón se habilita en successStop o failureStop
+      });
+    });
+    
+    $('stopBtn').addEventListener('click', ()=>{ 
+      stopAll(); 
+    });
+  });
+  </script>
+</body>
+</html>
