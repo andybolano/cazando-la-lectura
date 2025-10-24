@@ -492,10 +492,12 @@
           // Similitud con lo que el TTS está diciendo AHORA (para detectar eco)
           const ttsEchoSimilarity = similarityWords(asrSlice, currentTTSWords);
 
-          // Similitud con CUALQUIER parte del párrafo (para saber si es lectura válida)
+          // Similitud con el párrafo DESDE la posición actual hacia ADELANTE (NO hacia atrás)
           let maxParagraphSimilarity = 0;
           const searchSize = Math.min(asrSlice.length, 8);
-          for(let i = 0; i <= paragraphTokens.length - searchSize; i++) {
+          // IMPORTANTE: Buscar solo desde currentWordIdx hacia adelante
+          const searchStart = Math.max(0, currentWordIdx - 5); // Permitir 5 palabras atrás por margen
+          for(let i = searchStart; i <= paragraphTokens.length - searchSize; i++) {
             const chunk = paragraphTokens.slice(i, i + searchSize);
             const chunkSim = similarityWords(asrSlice, chunk);
             if(chunkSim > maxParagraphSimilarity) {
@@ -741,7 +743,7 @@
     message.innerHTML = `
       😞 ¡LOOSER! 😞<br>
       <div style="font-size: 18px; margin-top: 10px;">
-        Tiempo agotado: 20 segundos
+        Tiempo agotado
       </div>
     `;
     document.body.appendChild(message);
